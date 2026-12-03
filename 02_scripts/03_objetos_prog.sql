@@ -167,3 +167,131 @@ SELECT fn_calcular_taxa_servico(300.00) AS taxa;
 
 -- Testar Function 2
 SELECT fn_lotacao_percentual_evento(1) AS percentual_ocupacao;
+DELIMITER $$
+
+-- Dá baixa no estoque automaticamente quando um item é inserido.
+CREATE TRIGGER trg_atualizar_estoque_apos_venda
+AFTER INSERT ON item_pedido
+FOR EACH ROW
+BEGIN
+    UPDATE lote
+    SET qtd_disponivel = qtd_disponivel - NEW.quantidade
+    WHERE id_lote = NEW.id_lote AND qtd_disponivel >= NEW.quantidade;
+
+    IF ROW_COUNT() = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Estoque insuficiente.';
+    END IF;
+END$$
+
+-- OLD tem o preço anterior, NEW tem o novo e a tabela já preenche a data do log.
+CREATE TRIGGER trg_auditoria_preco_lote
+AFTER UPDATE ON lote
+FOR EACH ROW
+BEGIN
+    IF OLD.preco_unitario <> NEW.preco_unitario THEN
+        INSERT INTO log_alteracao_preco
+            (id_lote, usuario_responsavel, valor_antigo, valor_novo)
+        VALUES
+            (NEW.id_lote, LEFT(USER(), 100), OLD.preco_unitario, NEW.preco_unitario);
+    END IF;
+END$$
+
+CREATE PROCEDURE sp_registrar_item_pedido(
+    IN p_id_pedido INT, IN p_id_lote INT, IN p_quantidade INT
+)
+BEGIN
+    DECLARE v_status VARCHAR(50);
+    DECLARE v_preco DECIMAL(10,2);
+    DECLARE v_estoque INT;
+    DECLARE v_subtotal DECIMAL(30,2);
+    DECLARE v_taxa DECIMAL(10,2);
+
+    -- Se der erro, desfaz a inclusão do item e a baixa no estoque.
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    -- FOR UPDATE mantém o pedido e o lote bloqueados até o fim da compra.
+    SELECT (SELECT descricao FROM status WHERE id_status = p.id_status)
+    INTO v_status
+    FROM pedido AS p
+    WHERE p.id_pedido = p_id_pedido
+    FOR UPDATE;
+
+    IF v_status IS NULL OR v_status NOT IN ('Pendente', 'Aguardando Pagamento') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Pedido inexistente ou fora do status de compra.';
+    END IF;
+
+    SELECT preco_unitario, qtd_disponivel INTO v_preco, v_estoque
+    FROM lote
+    WHERE id_lote = p_id_lote
+      AND NOW() BETWEEN data_inicio_venda AND data_fim_venda
+    FOR UPDATE;
+
+    IF v_preco IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Lote inexistente ou fora do prazo de venda.';
+    END IF;
+
+    IF p_quantidade IS NULL OR p_quantidade <= 0 OR p_quantidade > v_estoque THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Quantidade inválida ou estoque insuficiente.';
+    END IF;
+
+    INSERT INTO item_pedido (id_pedido, id_lote, quantidade, preco_unitario_venda)
+    VALUES (p_id_pedido, p_id_lote, p_quantidade, v_preco);
+
+    -- Soma pelo preço salvo em cada item e usa a function de taxa do grupo.
+    SELECT SUM(quantidade * preco_unitario_venda) INTO v_subtotal
+    FROM item_pedido WHERE id_pedido = p_id_pedido;
+
+    SET v_taxa = fn_calcular_taxa_servico(v_subtotal);
+
+    UPDATE pedido SET taxa_servico = v_taxa, valor_total = v_subtotal + v_taxa
+    WHERE id_pedido = p_id_pedido;
+
+    COMMIT;
+END$$
+
+CREATE PROCEDURE sp_cancelar_pedido(IN p_id_pedido INT)
+BEGIN
+    DECLARE v_status VARCHAR(50);
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    SELECT (SELECT descricao FROM status WHERE id_status = p.id_status)
+    INTO v_status
+    FROM pedido AS p
+    WHERE p.id_pedido = p_id_pedido
+    FOR UPDATE;
+
+    -- Bloqueia um segundo cancelamento para evitar devolver ingressos em dobro.
+    IF v_status IS NULL OR v_status IN ('Cancelado', 'Estornado') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Pedido inexistente, cancelado ou estornado.';
+    END IF;
+
+    -- Soma por lote porque um pedido pode ter várias linhas do mesmo lote.
+    UPDATE lote AS l
+    JOIN (
+        SELECT id_lote, SUM(quantidade) AS quantidade
+        FROM item_pedido WHERE id_pedido = p_id_pedido
+        GROUP BY id_lote
+    ) AS itens ON itens.id_lote = l.id_lote
+    SET l.qtd_disponivel = l.qtd_disponivel + itens.quantidade;
+
+    UPDATE pedido
+    SET id_status = (SELECT id_status FROM status WHERE descricao = 'Cancelado')
+    WHERE id_pedido = p_id_pedido;
+
+    COMMIT;
+END$$
+
+DELIMITER ;
